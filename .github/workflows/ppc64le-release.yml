@@ -8,7 +8,8 @@
 # Result:  ghcr.io/<owner>/plugin-barman-cloud:v<version>
 #          ghcr.io/<owner>/plugin-barman-cloud-sidecar:v<version>
 #          manifest.yaml (workflow artifact) pointing at both images
-#          Both images are signed with cosign (keyless, GitHub OIDC).
+#          Both images carry an SBOM and BuildKit provenance per platform, are signed with
+#          cosign (keyless, GitHub OIDC) and have a signed SLSA build provenance attestation.
 name: ppc64le-release
 on:
   push:
@@ -28,6 +29,7 @@ jobs:
       contents: read
       packages: write
       id-token: write
+      attestations: write
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -63,13 +65,24 @@ jobs:
         run: >
           docker buildx build --push --platform "${PLATFORMS}"
           --file containers/Dockerfile.plugin --build-arg GO_VERSION="${GO_VERSION}"
+          --attest type=provenance,mode=max --attest type=sbom
           --metadata-file plugin-metadata.json --tag "${PLUGIN_IMAGE}" .
 
       - name: Build and push sidecar
         run: >
           docker buildx build --push --platform "${PLATFORMS}"
           --file containers/Dockerfile.sidecar --build-arg GO_VERSION="${GO_VERSION}"
+          --attest type=provenance,mode=max --attest type=sbom
           --metadata-file sidecar-metadata.json --tag "${SIDECAR_IMAGE}" .
+
+      - name: Image digests
+        id: images
+        run: |
+          for i in plugin sidecar; do
+            jq -r --arg i "$i" '
+              "\($i)_name=\(."image.name" | sub(":[^:/]*$"; ""))",
+              "\($i)_digest=\(."containerimage.digest")"' "$i-metadata.json"
+          done >> "$GITHUB_OUTPUT"
 
       - name: Install cosign
         uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
@@ -78,6 +91,22 @@ jobs:
         run: |
           images=$(jq -r '."image.name" + "@" + ."containerimage.digest"' plugin-metadata.json sidecar-metadata.json)
           cosign sign --yes ${images}
+
+      - name: Attest plugin build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ steps.images.outputs.plugin_name }}
+          subject-digest: ${{ steps.images.outputs.plugin_digest }}
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Attest sidecar build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ steps.images.outputs.sidecar_name }}
+          subject-digest: ${{ steps.images.outputs.sidecar_digest }}
+          push-to-registry: true
+          create-storage-record: false
 
       - name: Generate manifest
         run: |
